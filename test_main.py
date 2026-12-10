@@ -114,3 +114,30 @@ def test_remove_missing_item():
     response = client.delete("/remove/999")
     assert response.status_code == 404
     assert response.json() == {"detail": "Item not found"}
+
+
+def test_security_headers_on_api():
+    """Every API response carries the security headers and the strict CSP."""
+    response = client.get("/")
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+    assert response.headers["Content-Security-Policy"] == main.API_CSP
+
+
+def test_docs_page_keeps_working():
+    """The Swagger page still loads (no strict CSP that would block its scripts)."""
+    response = client.get("/docs")
+    assert response.status_code == 200
+    assert "Content-Security-Policy" not in response.headers
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_cors_allows_only_listed_origins():
+    """CORS answers a listed origin and ignores any other website."""
+    allowed = client.get("/", headers={"Origin": "http://localhost:3000"})
+    assert allowed.headers["access-control-allow-origin"] == "http://localhost:3000"
+    other = client.get("/", headers={"Origin": "https://evil.example"})
+    assert "access-control-allow-origin" not in other.headers

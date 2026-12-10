@@ -69,6 +69,48 @@ The `test` jobs only start after `pylint` succeeds. A branch is merged into `mai
 pull request only when the pipeline is green. That is continuous integration: the whole
 application is checked automatically before every merge.
 
+## Projet DevOps – DevSecOps (Semgrep, Trivy, OWASP ZAP)
+
+Security is checked automatically in the same CI pipeline, after the tests. Every tool is a
+gate: a serious finding turns the pipeline red and blocks the merge into `main`.
+
+```
+pylint → run-test + calculate-coverage → semgrep-sast + trivy-fs → build-image → trivy-image → zap-dast
+```
+
+| Stage | Job | Tool | What it checks | Fails on |
+|---|---|---|---|---|
+| sast | `semgrep-sast` | Semgrep 1.186.0 | Insecure patterns in the source code (rulesets `p/python`, `p/security-audit`, `p/secrets`, `p/dockerfile`) | any finding |
+| sca | `trivy-fs` | Trivy 0.76.2 | Known CVEs in `uv.lock` / `requirements.txt`, leaked secrets, Dockerfile misconfigurations | fixable HIGH/CRITICAL |
+| build | `build-image` | Docker | Builds the image from the `Dockerfile` | build error |
+| image_scan | `trivy-image` | Trivy 0.76.2 | CVEs in the image (Debian packages + installed Python packages) | fixable HIGH/CRITICAL |
+| dast | `zap-dast` | OWASP ZAP 2.17.0 | Starts the container and attacks every endpoint of `/openapi.json` | rules marked `FAIL` in `.zap/rules.tsv` |
+
+Results: Semgrep and Trivy publish SARIF files to the **Security** tab (code scanning), the
+Trivy image table and the ZAP report appear in the run summary, and the ZAP HTML/JSON reports
+are saved as the `zap-report` artifact.
+
+Problems found by the pipeline and fixed:
+
+| Tool | Finding | Fix |
+|---|---|---|
+| Semgrep | `wildcard-cors`: `allow_origins=["*"]` | Origins read from `ALLOWED_ORIGINS` (default `http://localhost:3000`) |
+| Trivy (fs) | certifi CVE-2026-144304 (CRITICAL), dnspython CVE-2026-128089 (HIGH) in `uv.lock` | `uv lock --upgrade-package certifi --upgrade-package dnspython` |
+| Trivy (image) | 9 HIGH CVEs in the Debian base image (glibc, openssl, zstd) | `apt-get upgrade` in the `Dockerfile` |
+| OWASP ZAP | `Cross-Origin-Resource-Policy Header Missing` (warning, 8 URLs) | Header `Cross-Origin-Resource-Policy: same-origin` added by the security-headers middleware |
+
+The middleware also sets `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
+`Cache-Control` and a strict CSP (added with the CORS fix; ZAP confirms them: 0 FAIL,
+117 PASS). ZAP's remaining warning, *Private IP Disclosure*, is expected: `/greeting`
+returns the server's IP address by design (TP2 requirement).
+
+Run the image locally:
+
+```bash
+docker build -t tp2devops .
+docker run -p 8000:8000 -e ALLOWED_ORIGINS=http://localhost:3000 tp2devops
+```
+
 ## Prerequisites
 
 - Python 3.10+

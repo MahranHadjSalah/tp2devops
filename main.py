@@ -1,23 +1,49 @@
 """Task Management API - FastAPI application for the DevOps TP (TP2/TP3)."""
+import os
 import socket
 from typing import Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 app = FastAPI(title="Task Management API")
 
-# Allow the frontend (e.g. a Next.js dev server on another origin) to call this
-# API directly from the browser. Tighten allow_origins to your frontend's exact
-# origin(s) before deploying to production.
+# Only the frontends listed here may call the API from a browser (fix for the
+# Semgrep finding "wildcard-cors": allow_origins=["*"] let any website call it).
+# Set ALLOWED_ORIGINS="https://a.example,https://b.example" to change the list.
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type"],
 )
+
+# The Swagger and ReDoc pages load scripts from a CDN, so they keep the
+# browser's default policy; every API response gets the strict one.
+DOC_PATHS = ("/docs", "/redoc")
+API_CSP = "default-src 'none'; frame-ancestors 'none'"
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Add security headers to every response (checked by the OWASP ZAP scan)."""
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    if not request.url.path.startswith(DOC_PATHS):
+        response.headers["Content-Security-Policy"] = API_CSP
+    return response
 
 
 class Operands(BaseModel):
