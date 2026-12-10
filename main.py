@@ -34,12 +34,13 @@ API_CSP = "default-src 'none'; frame-ancestors 'none'"
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
-    """Add security headers to every response (fix for the OWASP ZAP alerts)."""
+    """Add security headers to every response (checked by the OWASP ZAP scan)."""
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Cache-Control"] = "no-store"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     if not request.url.path.startswith(DOC_PATHS):
         response.headers["Content-Security-Policy"] = API_CSP
     return response

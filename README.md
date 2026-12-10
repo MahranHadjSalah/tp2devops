@@ -97,7 +97,12 @@ Problems found by the pipeline and fixed:
 | Semgrep | `wildcard-cors`: `allow_origins=["*"]` | Origins read from `ALLOWED_ORIGINS` (default `http://localhost:3000`) |
 | Trivy (fs) | certifi CVE-2026-144304 (CRITICAL), dnspython CVE-2026-128089 (HIGH) in `uv.lock` | `uv lock --upgrade-package certifi --upgrade-package dnspython` |
 | Trivy (image) | 9 HIGH CVEs in the Debian base image (glibc, openssl, zstd) | `apt-get upgrade` in the `Dockerfile` |
-| OWASP ZAP | Missing security headers | Middleware adding `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cache-Control` and a strict CSP |
+| OWASP ZAP | `Cross-Origin-Resource-Policy Header Missing` (warning, 8 URLs) | Header `Cross-Origin-Resource-Policy: same-origin` added by the security-headers middleware |
+
+The middleware also sets `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
+`Cache-Control` and a strict CSP (added with the CORS fix; ZAP confirms them: 0 FAIL,
+117 PASS). ZAP's remaining warning, *Private IP Disclosure*, is expected: `/greeting`
+returns the server's IP address by design (TP2 requirement).
 
 Run the image locally:
 
