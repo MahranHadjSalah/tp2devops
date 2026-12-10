@@ -1,0 +1,19 @@
+# Only main.py and requirements-prod.txt are needed in the image.
+.git/
+.github/
+.gitlab-ci.yml
+.zap/
+.semgrepignore
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+coverage.xml
+report.xml
+htmlcov/
+test_main.py
+*.md
+*.sarif
+docs/

@@ -7,6 +7,15 @@ on:
 permissions:
   contents: read
   checks: write
+  security-events: write  # lets Semgrep and Trivy publish their results in the Security tab
+
+env:
+  IMAGE: tp2devops:ci
+  # Security tools pinned to exact versions (the Trivy image also by digest: the
+  # trivy-action tags were hijacked in March 2026, so we run the official image instead).
+  SEMGREP_VERSION: "1.186.0"
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:2.17.0
 
 jobs:
   # ---------- stage: code_quality ----------
@@ -66,3 +75,156 @@ jobs:
           path: |
             coverage.xml
             htmlcov/
+
+  # ---------- stage: sast (DevSecOps) ----------
+  # Semgrep reads the source code (without running it) and looks for insecure patterns.
+  semgrep-sast:
+    needs: [run-test, calculate-coverage]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Semgrep
+        run: pip install "semgrep==${SEMGREP_VERSION}"
+      - name: Semgrep scan (fails on any finding)
+        run: >
+          semgrep scan
+          --config p/python --config p/security-audit --config p/secrets --config p/dockerfile
+          --metrics=off --error
+          --sarif-output=semgrep.sarif --text-output=semgrep.txt
+      - name: Show findings in the run summary
+        if: always()
+        run: |
+          echo "## Semgrep (SAST)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -s semgrep.txt ]; then
+            { echo '```'; cat semgrep.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No findings :white_check_mark:" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Publish results to the Security tab
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  # ---------- stage: sca (DevSecOps) ----------
+  # Trivy checks the dependencies (requirements.txt, uv.lock) for known CVEs, looks for
+  # leaked secrets, and checks the Dockerfile for bad practices.
+  trivy-fs:
+    needs: [run-test, calculate-coverage]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy - full report (SARIF for the Security tab)
+        run: >
+          docker run --rm -v "$PWD:/src" -v "$HOME/.cache/trivy:/root/.cache/trivy" "$TRIVY_IMAGE"
+          fs --scanners vuln,secret,misconfig --format sarif --output /src/trivy-fs.sarif /src
+      - name: Trivy - dependencies and secrets (fails on HIGH/CRITICAL)
+        run: >
+          docker run --rm -v "$PWD:/src" -v "$HOME/.cache/trivy:/root/.cache/trivy" "$TRIVY_IMAGE"
+          fs --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 /src
+      - name: Trivy - Dockerfile misconfigurations (fails on HIGH/CRITICAL)
+        if: always()
+        run: >
+          docker run --rm -v "$PWD:/src" -v "$HOME/.cache/trivy:/root/.cache/trivy" "$TRIVY_IMAGE"
+          config --severity HIGH,CRITICAL --exit-code 1 /src
+      - name: Publish results to the Security tab
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+  # ---------- stage: build ----------
+  build-image:
+    needs: [semgrep-sast, trivy-fs]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the Docker image
+        run: docker build -t "$IMAGE" .
+      - name: Save the image for the next jobs
+        run: docker save "$IMAGE" -o image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar
+          retention-days: 1
+
+  # ---------- stage: image_scan (DevSecOps) ----------
+  # Trivy scans the built image: OS packages of the base image + Python packages installed in it.
+  trivy-image:
+    needs: build-image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+      - name: Trivy - image report (table in the run summary)
+        run: |
+          docker run --rm -v "$PWD:/src" -v "$HOME/.cache/trivy:/root/.cache/trivy" "$TRIVY_IMAGE" \
+            image --input /src/image.tar --severity MEDIUM,HIGH,CRITICAL --output /src/trivy-image.txt
+          echo "## Trivy - Docker image scan" >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; cat trivy-image.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Trivy - SARIF for the Security tab
+        run: >
+          docker run --rm -v "$PWD:/src" -v "$HOME/.cache/trivy:/root/.cache/trivy" "$TRIVY_IMAGE"
+          image --input /src/image.tar --format sarif --output /src/trivy-image.sarif
+      - name: Trivy - image gate (fails on fixable HIGH/CRITICAL)
+        run: >
+          docker run --rm -v "$PWD:/src" -v "$HOME/.cache/trivy:/root/.cache/trivy" "$TRIVY_IMAGE"
+          image --input /src/image.tar --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+      - name: Publish results to the Security tab
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-image-report
+          path: trivy-image.txt
+
+  # ---------- stage: dast (DevSecOps) ----------
+  # The image is started like in production, then OWASP ZAP attacks every endpoint listed
+  # in the OpenAPI spec that FastAPI generates (/openapi.json).
+  zap-dast:
+    needs: trivy-image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+      - name: Start the application container
+        run: |
+          docker load -i image.tar
+          docker run -d --name api -p 8000:8000 "$IMAGE"
+          for i in $(seq 1 30); do curl -sf http://localhost:8000/ && break; sleep 1; done
+          curl -sf http://localhost:8000/openapi.json > /dev/null
+      - name: OWASP ZAP API scan
+        run: |
+          mkdir -p zap && cp .zap/rules.tsv zap/ && chmod -R 777 zap
+          docker run --rm --network host -v "$PWD/zap:/zap/wrk:rw" "$ZAP_IMAGE" \
+            zap-api-scan.py -t http://localhost:8000/openapi.json -f openapi \
+            -c rules.tsv -I -r zap-report.html -J zap-report.json -w zap-report.md
+      - name: Show the ZAP report in the run summary
+        if: always()
+        run: |
+          echo "## OWASP ZAP (DAST)" >> "$GITHUB_STEP_SUMMARY"
+          cat zap/zap-report.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "No report" >> "$GITHUB_STEP_SUMMARY"
+      - name: Application logs
+        if: always()
+        run: docker logs api | tail -50
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap-report
+          path: |
+            zap/zap-report.html
+            zap/zap-report.json
+            zap/zap-report.md
