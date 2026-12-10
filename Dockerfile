@@ -6,6 +6,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Apply the Debian security updates: the base image is built before some patches
+# are published (Trivy found glibc, openssl and zstd CVEs that are already fixed).
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
 # Only the runtime dependencies go into the image (no pytest / pylint): fewer
 # packages means a smaller attack surface and fewer CVEs for Trivy to find.
 COPY requirements-prod.txt .
